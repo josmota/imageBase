@@ -23,11 +23,12 @@ LABEL org.opencontainers.image.description="Base de build: Ubuntu + Node.js ${NO
 
 RUN apt-get update && \
     apt-get -y upgrade && \
-    apt-get -y install curl gnupg ca-certificates build-essential git python3 locales && \
+    apt-get -y install --no-install-recommends \
+      curl gnupg ca-certificates build-essential git openssh-client python3 locales && \
     curl -fsSL -o /tmp/nodesource.sh "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" && \
     bash /tmp/nodesource.sh && \
     rm /tmp/nodesource.sh && \
-    apt-get -y install nodejs && \
+    apt-get -y install --no-install-recommends nodejs && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
@@ -64,8 +65,9 @@ RUN apt-get update && \
 # Só o executável do Node, sem npm nem compiladores
 COPY --from=build /usr/bin/node /usr/bin/node
 
-# "node -v" falha o build se faltar alguma biblioteca
+# Falha o build se faltar alguma biblioteca ou se crypto/Intl não funcionarem
 RUN node -v && \
+    node -e "require('crypto').createHash('sha256').update('x').digest('hex'); if (new Intl.NumberFormat('pt-BR').format(1234.5) !== '1.234,5') throw new Error('Intl pt-BR falhou')" && \
     groupadd -g 10001 app && \
     useradd -u 10001 -g app -m -s /usr/sbin/nologin app
 
@@ -73,6 +75,9 @@ ENV NODE_ENV=production \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
+# /app fica com o root de propósito: a aplicação lê e executa, mas não consegue
+# alterar o próprio código. Se precisar gravar, crie na imagem da aplicação uma
+# pasta só para isso e dê a ela o dono 10001.
 WORKDIR /app
 USER 10001:10001
 ENTRYPOINT ["/usr/bin/tini", "--"]
