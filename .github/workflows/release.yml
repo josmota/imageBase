@@ -1,10 +1,14 @@
 name: Build e release das imagens base
 
 # Fluxo:
-#  - Pull request: só faz o build das imagens (não publica), para validar.
-#  - Push de tag v* (ex.: v1.0.0): faz build, publica no GHCR e cria a GitHub Release.
+#  - Pull request: faz o build e testa as imagens (não publica).
+#  - Push de tag v* (ex.: v1.1.0): build, teste, publica no GHCR e cria a GitHub Release.
 #  - Manual (Actions > Run workflow): rebuild e publicação sem criar release,
 #    útil para pegar patches de segurança do Ubuntu/Node.
+#
+# A imagem ubuntu26.04-node26 é publicada em duas versões:
+#  - build:   com npm, git e compiladores. Só para compilar.
+#  - runtime: só o Node, sem root. Para produção.
 on:
   pull_request:
     paths:
@@ -29,90 +33,138 @@ env:
   IMAGE_NAME: ${{ github.repository_owner }}/base-image
 
 permissions:
-  contents: write   # criar a GitHub Release
-  packages: write   # publicar no GHCR
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write   # publicar no GHCR
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Legado: Node 20 não recebe mais correções de segurança
           - variant: ubuntu22.04-node20
-            latest: false
-          - variant: ubuntu26.04-node26
-            latest: true   # a imagem nova recebe também a tag "latest"
+            pasta: ubuntu22.04-node20
+            tipo: legado
+            target: ""
+          - variant: ubuntu26.04-node26-build
+            pasta: ubuntu26.04-node26
+            tipo: build
+            target: build
+          - variant: ubuntu26.04-node26-runtime
+            pasta: ubuntu26.04-node26
+            tipo: runtime
+            target: runtime
     steps:
       - name: Decidir se esta variante roda
         id: gate
+        env:
+          EVENTO: ${{ github.event_name }}
+          ESCOLHIDA: ${{ inputs.variant }}
+          PASTA: ${{ matrix.pasta }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] \
-             && [ "${{ inputs.variant }}" != "todas" ] \
-             && [ "${{ inputs.variant }}" != "${{ matrix.variant }}" ]; then
+          if [ "$EVENTO" = "workflow_dispatch" ] \
+             && [ "$ESCOLHIDA" != "todas" ] \
+             && [ "$ESCOLHIDA" != "$PASTA" ]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: steps.gate.outputs.run == 'true'
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
         if: steps.gate.outputs.run == 'true'
 
-      - name: Login no GHCR
-        if: steps.gate.outputs.run == 'true' && github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Tags geradas (exemplo para a tag git v1.2.0):
-      #   ghcr.io/<owner>/base-image:ubuntu26.04-node26          (sempre a mais recente da variante)
-      #   ghcr.io/<owner>/base-image:ubuntu26.04-node26-v1.2.0   (imutável, use em produção)
-      #   ghcr.io/<owner>/base-image:ubuntu26.04-node26-20261023 (rebuilds manuais)
-      #   ghcr.io/<owner>/base-image:latest                       (só a variante nova)
+      # Tags geradas (exemplo para a tag git v1.1.0):
+      #   base-image:ubuntu26.04-node26-build            (sempre a mais recente)
+      #   base-image:ubuntu26.04-node26-build-v1.1.0     (fixa)
+      #   base-image:ubuntu26.04-node26-runtime          (sempre a mais recente)
+      #   base-image:ubuntu26.04-node26-runtime-v1.1.0   (fixa, use em produção)
+      #   base-image:<variante>-20261229                 (rebuilds manuais)
+      # Compatibilidade: os nomes antigos apontam para a imagem "build":
+      #   base-image:ubuntu26.04-node26, :ubuntu26.04-node26-v1.1.0 e :latest
       - name: Metadados e tags
         if: steps.gate.outputs.run == 'true'
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           flavor: |
             latest=false
           tags: |
-            type=raw,value=${{ matrix.variant }}
+            type=raw,value=${{ matrix.variant }},priority=1000
             type=semver,pattern={{version}},prefix=${{ matrix.variant }}-v
             type=raw,value=${{ matrix.variant }}-{{date 'YYYYMMDD'}},enable=${{ github.event_name == 'workflow_dispatch' }}
-            type=raw,value=latest,enable=${{ matrix.latest && github.event_name != 'pull_request' }}
+            type=raw,value=${{ matrix.pasta }},enable=${{ matrix.tipo == 'build' }}
+            type=semver,pattern={{version}},prefix=${{ matrix.pasta }}-v,enable=${{ matrix.tipo == 'build' }}
+            type=raw,value=latest,enable=${{ matrix.tipo == 'build' }}
 
-      - name: Build e push
+      # Fora de pull request o cache é ignorado: com ele, o "apt-get upgrade"
+      # seria reaproveitado e os patches de segurança não entrariam na imagem.
+      - name: Build
         if: steps.gate.outputs.run == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
-          context: images/${{ matrix.variant }}
+          context: images/${{ matrix.pasta }}
+          target: ${{ matrix.target }}
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          load: true
+          push: false
+          pull: true
+          no-cache: ${{ github.event_name != 'pull_request' }}
+          provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=${{ matrix.variant }}
 
-      - name: Teste rápido da imagem
-        if: steps.gate.outputs.run == 'true' && github.event_name != 'pull_request'
+      - name: Testar antes de publicar
+        if: steps.gate.outputs.run == 'true'
+        env:
+          IMG: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ matrix.variant }}
+          TIPO: ${{ matrix.tipo }}
         run: |
-          IMG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ matrix.variant }}"
-          docker run --rm "$IMG" bash -c "node -v && npm -v && git --version && python3 --version && locale"
+          if [ "$TIPO" = "runtime" ]; then
+            docker run --rm "$IMG" node -v
+            test "$(docker run --rm "$IMG" id -u)" = "10001"
+            docker run --rm "$IMG" sh -c \
+              'for p in curl git gcc python3 npm; do if command -v "$p"; then echo "ERRO: $p não deveria estar na imagem de produção"; exit 1; fi; done'
+          else
+            docker run --rm "$IMG" bash -c "node -v && npm -v && git --version && python3 --version && locale"
+          fi
+
+      - name: Login no GHCR
+        if: steps.gate.outputs.run == 'true' && github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Publica exatamente a imagem que foi testada
+      - name: Publicar
+        if: steps.gate.outputs.run == 'true' && github.event_name != 'pull_request'
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          for tag in $TAGS; do
+            docker push "$tag"
+          done
 
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # criar a GitHub Release
     steps:
       - name: Criar GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           generate_release_notes: true
           body: |
@@ -120,10 +172,15 @@ jobs:
 
             | Variante | Tag fixa desta release |
             |---|---|
-            | Ubuntu 26.04 + Node 26 (atual) | `ghcr.io/${{ env.IMAGE_NAME }}:ubuntu26.04-node26-${{ github.ref_name }}` |
-            | Ubuntu 22.04 + Node 20 (legado) | `ghcr.io/${{ env.IMAGE_NAME }}:ubuntu22.04-node20-${{ github.ref_name }}` |
+            | Ubuntu 26.04 + Node 26, produção | `ghcr.io/${{ env.IMAGE_NAME }}:ubuntu26.04-node26-runtime-${{ github.ref_name }}` |
+            | Ubuntu 26.04 + Node 26, build | `ghcr.io/${{ env.IMAGE_NAME }}:ubuntu26.04-node26-build-${{ github.ref_name }}` |
+            | Ubuntu 22.04 + Node 20 (legado, sem suporte) | `ghcr.io/${{ env.IMAGE_NAME }}:ubuntu22.04-node20-${{ github.ref_name }}` |
 
             Uso no Dockerfile do projeto:
             ```dockerfile
-            FROM ghcr.io/${{ env.IMAGE_NAME }}:ubuntu26.04-node26-${{ github.ref_name }}
+            FROM ghcr.io/${{ env.IMAGE_NAME }}:ubuntu26.04-node26-build-${{ github.ref_name }} AS build
+            # ... compila a aplicação ...
+
+            FROM ghcr.io/${{ env.IMAGE_NAME }}:ubuntu26.04-node26-runtime-${{ github.ref_name }}
+            # ... copia só o resultado ...
             ```
